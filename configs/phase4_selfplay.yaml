@@ -1,0 +1,66 @@
+# Phase 4: Full Multi-LoRA Self-Play + PFSP + Shaping Annealing (Single RTX 5090)
+
+run_name: phase4_pfsp_selfplay
+output_dir: outputs/phase4_pfsp
+use_wandb: true
+wandb_project: rlpost-minidiplomacy
+
+env:
+  units_per_player: 2
+  max_turns: 10
+  win_scs: 4
+  history_window: 2
+  shaping_weight: 1.0
+  shaping_anneal_start_step: 60
+  shaping_anneal_end_step: 160
+  sc_diff_reward: 0.1
+  cross_support_reward: 0.05
+  format_penalty: 0.05
+
+model:
+  base_model: Qwen/Qwen3-4B
+  init_adapter_path: null  # Recommended: point to best Phase 3 adapter
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+
+vllm:
+  gpu_memory_utilization: 0.55
+  max_model_len: 1536
+  max_completion_tokens: 384
+  temperature: 0.85
+  top_p: 0.95
+  eval_temperature: 0.2
+  max_loras: 4
+  enforce_eager: true
+  sleep_level: 1
+  offload_trainer_during_rollout: true
+
+pfsp:
+  fixed_bot_tier: null
+  latest_prob: 0.50
+  snapshot_prob: 0.30
+  bot_prob: 0.20
+  bot_tiers: ["T1", "T2", "T3"]
+  snapshot_every_steps: 15
+  pfsp_eps: 0.05
+
+rl:
+  num_steps: 250
+  games_per_step: 128
+  gamma: 0.99
+  advantage_mode: dr_grpo
+  group_by_matchup: true
+  dr_grpo_length_norm: true
+  ppo_epochs: 2
+  micro_batch_size: 4
+  grad_accum_steps: 8
+  learning_rate: 1.2e-5
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  clip_eps: 0.2
+  kl_beta: 0.02
+  use_8bit_adam: true
+  eval_every_steps: 15
+  eval_games_per_tier: 100
+  seed: 42

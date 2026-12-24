@@ -1,0 +1,22 @@
+# Phase 2: Fast LoRA SFT Warmup (~10 min on RTX 5090)
+# First generate trajectories:
+#   uv run rlpost-gen-sft --output data/sft_trajectories.jsonl --num-samples 800 --teacher T3 --opponent T2
+# Then run SFT:
+#   uv run rlpost-sft --config configs/phase2_sft.yaml
+
+run_name: minidiplomacy_sft_warmup
+data_path: data/sft_trajectories.jsonl
+output_dir: outputs/sft_adapter
+epochs: 2
+batch_size: 4
+grad_accum_steps: 4
+learning_rate: 2.0e-4
+max_seq_len: 1024
+use_8bit_adam: true
+seed: 42
+
+model:
+  base_model: Qwen/Qwen3-4B
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.0

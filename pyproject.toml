@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rlpost"
+version = "0.1.0"
+description = "Multi-Agent RL Post-Training via 2v2 Zero-Press Mini-Diplomacy with LoRA + Self-Play on a single RTX 5090"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy>=2.0.0",
+    "pydantic>=2.8.0",
+    "pyyaml>=6.0.2",
+    "rich>=13.9.0",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.7.0",
+    "transformers>=4.51.0",
+    "peft>=0.15.0",
+    "accelerate>=1.5.0",
+    "bitsandbytes>=0.45.0",
+    "safetensors>=0.5.0",
+    "wandb>=0.19.0",
+]
+vllm = [
+    "vllm>=0.8.5",
+]
+all = [
+    "rlpost[train,vllm]",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+]
+
+[project.scripts]
+rlpost-tournament = "rlpost.eval.tournament:main"
+rlpost-gen-sft = "rlpost.scripts.generate_sft_data:main"
+rlpost-sft = "rlpost.trainer.sft_warmup:main"
+rlpost-train = "rlpost.trainer.run_rl:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rlpost"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
