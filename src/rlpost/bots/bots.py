@@ -7,8 +7,8 @@ Tiers:
 - T2 (HeuristicSupportBot): Coordinates SUPPORT onto contested/defended SCs and
   attempts to cut enemy supports on contested SCs.
 - T3 (JointOnePlySearchBot): Evaluates candidate joint team plans via 1-ply
-  lookahead against assumed enemy responses (greedy + heuristic support) using
-  a heuristic board score (SCs + units + center control + SC proximity).
+  lookahead against an ensemble of assumed enemy responses (greedy, support-push,
+  and support-cut) using a heuristic board score.
 """
 
 from __future__ import annotations
@@ -30,7 +30,6 @@ from rlpost.env.graph import (
 from rlpost.env.parser import format_orders_block
 from rlpost.env.types import (
     OPPONENT_TEAM,
-    PLAYER_PARTNER,
     PLAYER_TEAM,
     TEAM_PLAYERS,
     Order,
@@ -83,7 +82,7 @@ class BaseBot(ABC):
         summary = "; ".join(o.to_str() for o in canon_orders) if canon_orders else "no units"
         return (
             f"Turn {obs['turn'] + 1}: SCs SOUTH {sc_s} vs NORTH {sc_n}. "
-            f"Coordinating {self.name} plan: {summary}."
+            f"Executing {self.name} plan: {summary}."
         )
 
 
@@ -149,9 +148,7 @@ class IndependentGreedyBot(BaseBot):
         orders: dict[str, Order] = {}
         claimed_dsts: set[str] = set()
 
-        my_units = env.player_units(player_id)
-        # Randomize unit evaluation order slightly to keep symmetry clean
-        ordered_units = list(my_units)
+        ordered_units = list(env.player_units(player_id))
         rng.shuffle(ordered_units)
 
         for u in ordered_units:
@@ -162,8 +159,8 @@ class IndependentGreedyBot(BaseBot):
             hold_score = 0.0
             if u.pos in SUPPLY_CENTERS and env.sc_owners[u.pos] == team:
                 threatened = any(adj in enemy_positions for adj in ADJACENCY[u.pos])
-                hold_score += 5.0 if threatened else 1.5
-            hold_score += rng.uniform(0.0, 0.25)
+                hold_score += 4.0 if threatened else 1.0
+            hold_score += rng.uniform(0.0, 1.5)
             candidates.append((hold_score, Order.hold(u.unit_id)))
 
             # Evaluate MOVE to each adjacent node (never SUPPORT)
@@ -173,27 +170,25 @@ class IndependentGreedyBot(BaseBot):
                 score = 0.0
                 occ_u = occ.get(adj)
                 if occ_u is not None and occ_u.team == team:
-                    # Don't knowingly bump a friendly unit
                     score -= 6.0
                 if adj in SUPPLY_CENTERS:
                     owner = env.sc_owners[adj]
                     if owner == enemy_team:
                         score += 11.0
                     elif owner is None:
-                        score += 9.0
+                        score += 8.5
                     else:
-                        # Defend own SC if threatened
                         if any(n in enemy_positions for n in ADJACENCY[adj]):
-                            score += 4.5
+                            score += 4.0
                         else:
                             score += 0.5
                 if occ_u is not None and occ_u.team == enemy_team:
-                    score += 4.5
+                    score += 5.0
                 new_dist = _nearest_sc_dist(adj, unowned)
                 score += 2.5 * (cur_dist - new_dist)
                 if adj in MIDFIELD_SCS:
-                    score += 1.0
-                score += rng.uniform(0.0, 0.25)
+                    score += 0.8
+                score += rng.uniform(0.0, 2.0)
                 candidates.append((score, Order.move(u.unit_id, adj)))
 
             best_order = max(candidates, key=lambda x: x[0])[1]
@@ -204,20 +199,22 @@ class IndependentGreedyBot(BaseBot):
         return orders
 
 
-def _plan_t2_team_orders(
+def _enemy_threat_count(env: MiniDiplomacyEnv, node: str, enemy_team: Team) -> int:
+    return sum(
+        1
+        for u in env.units.values()
+        if u.team == enemy_team and (u.pos == node or node in ADJACENCY_SET[u.pos])
+    )
+
+
+def _plan_heuristic_support_orders(
     env: MiniDiplomacyEnv,
     team: Team,
     rng: random.Random,
+    cut_prob: float = 0.45,
     player_filter: int | None = None,
 ) -> dict[str, Order]:
-    """Heuristic Support planner shared across team conventions (zero-chat).
-
-    Because both teammates run the same symmetric canonical logic on the shared
-    board state, they implicitly agree on:
-      - Who attacks a contested SC and who provides SUPPORT (2v1 push).
-      - When to cut an enemy supporter adjacent to a contested SC.
-      - When to support a teammate defending a threatened SC.
-    """
+    """Heuristic Support logic: combines SC support pushes, SC defense, and support cutting."""
     enemy_team = OPPONENT_TEAM[team]
     team_units = sorted(
         (u for u in env.units.values() if u.team == team),
@@ -234,17 +231,34 @@ def _plan_t2_team_orders(
     claimed_dsts: set[str] = set()
     used_units: set[str] = set()
 
-    # Deterministic canonical key for a node/unit from team perspective so
-    # SOUTH and NORTH break ties identically (symmetrically, using rng only on ties).
-    def enemy_threat_count(node: str) -> int:
-        return sum(1 for e in enemy_units if e.pos == node or node in ADJACENCY_SET[e.pos])
+    # 1. Tactical support cutting: a flank unit adjacent to an enemy flank unit that can
+    #    support a contested SC will attempt to cut that enemy support with `cut_prob`.
+    if cut_prob > 0.0:
+        for u in team_units:
+            if u.unit_id in used_units or u.pos in SUPPLY_CENTERS:
+                continue
+            cut_targets = [
+                e
+                for e in enemy_units
+                if e.pos in ADJACENCY_SET[u.pos]
+                and e.pos not in SUPPLY_CENTERS
+                and any(
+                    sc in ADJACENCY_SET[e.pos] and sc in unowned
+                    for sc in SUPPLY_CENTERS
+                )
+            ]
+            if cut_targets and rng.random() < cut_prob:
+                target = rng.choice(cut_targets)
+                assigned[u.unit_id] = Order.move(u.unit_id, target.pos)
+                used_units.add(u.unit_id)
+                claimed_dsts.add(target.pos)
 
-    # 1. Identify high-value contested SCs (unowned/enemy SCs reachable by >= 2 team units)
+    # 2. Coordinated 2v1 pushes onto contested/defended unowned or enemy SCs
     target_scs = sorted(
         unowned,
         key=lambda sc: (
             -(10 if env.sc_owners[sc] == enemy_team else 8),
-            -enemy_threat_count(sc),
+            -_enemy_threat_count(env, sc, enemy_team),
             rng.random(),
         ),
     )
@@ -253,40 +267,30 @@ def _plan_t2_team_orders(
         adj_allies = [
             u for u in team_units if u.unit_id not in used_units and sc in ADJACENCY_SET[u.pos]
         ]
-        # Prefer pushing with 2 units if enemy occupies or threatens the SC
-        threat = enemy_threat_count(sc)
+        threat = _enemy_threat_count(env, sc, enemy_team)
         if len(adj_allies) >= 2 and threat >= 1:
-            # Choose attacker: prefer unit NOT on an owned threatened SC (or non-flank if equal)
-            def _attacker_rank(u: Unit) -> tuple[int, int, str]:
-                on_owned_sc = 1 if (u.pos in SUPPLY_CENTERS and env.sc_owners[u.pos] == team) else 0
-                is_flank = 0 if u.pos not in SUPPLY_CENTERS else 1
-                # Prefer moving the unit that is NOT defending a threatened home SC,
-                # and prefer slot 0 (home/midfield) to take the SC while flank supports
-                return (
-                    1 if (on_owned_sc and enemy_threat_count(u.pos) > 0) else 0,
+            # Home/SC unit pushes while flank supports (classic Home-Push convention)
+            adj_allies.sort(
+                key=lambda u: (
+                    0 if u.pos in SUPPLY_CENTERS else 1,
                     0 if u.unit_id.endswith("_0") else 1,
-                    is_flank,
                 )
-
-            adj_allies.sort(key=_attacker_rank)
+            )
             attacker = adj_allies[0]
             supporter = adj_allies[1]
-
-            # Check if a 3rd unit can cut an enemy supporter threatening this SC
             assigned[attacker.unit_id] = Order.move(attacker.unit_id, sc)
             assigned[supporter.unit_id] = Order.support(supporter.unit_id, attacker.unit_id, sc)
             used_units.add(attacker.unit_id)
             used_units.add(supporter.unit_id)
             claimed_dsts.add(sc)
 
-    # 2. Defend owned SCs threatened by >= 2 enemies with HOLD + SUPPORT
+    # 3. Defend owned SCs threatened by >= 2 enemies with HOLD + SUPPORT
     owned_scs = [sc for sc in SUPPLY_CENTERS if env.sc_owners[sc] == team]
     for sc in owned_scs:
         occupant = occ.get(sc)
         if occupant is None or occupant.team != team or occupant.unit_id in used_units:
             continue
-        threat = enemy_threat_count(sc)
-        if threat >= 2:
+        if _enemy_threat_count(env, sc, enemy_team) >= 2:
             supporters = [
                 u
                 for u in team_units
@@ -302,55 +306,17 @@ def _plan_t2_team_orders(
                 assigned[sup.unit_id] = Order.support(sup.unit_id, occupant.unit_id, sc)
                 used_units.add(sup.unit_id)
 
-    # 3. Cut potential enemy supports on contested SCs
+    # 4. Remaining units: reinforce an assigned push if adjacent, else advance toward SCs
     for u in team_units:
         if u.unit_id in used_units:
             continue
-        # Look for adjacent enemy units that are themselves adjacent to a contested SC
-        cut_targets = [
-            e
-            for e in enemy_units
-            if e.pos in ADJACENCY_SET[u.pos]
-            and any(
-                sc in ADJACENCY_SET[e.pos] and sc in SUPPLY_CENTERS
-                for sc in SUPPLY_CENTERS
-            )
-            and e.pos not in claimed_dsts
-        ]
-        if cut_targets:
-            # Prefer cutting an enemy on a flank (non-SC) who is likely supporting an SC push
-            cut_targets.sort(
-                key=lambda e: (
-                    0 if e.pos not in SUPPLY_CENTERS else 1,
-                    -len([s for s in SUPPLY_CENTERS if s in ADJACENCY_SET[e.pos]]),
-                )
-            )
-            best_cut = cut_targets[0]
-            # Only cut if we don't have a free uncontested SC to grab immediately
-            free_scs = [
-                adj
-                for adj in ADJACENCY[u.pos]
-                if adj in unowned
-                and adj not in claimed_dsts
-                and enemy_threat_count(adj) == 0
-            ]
-            if not free_scs:
-                assigned[u.unit_id] = Order.move(u.unit_id, best_cut.pos)
-                used_units.add(u.unit_id)
-                claimed_dsts.add(best_cut.pos)
-
-    # 4. Remaining units: support an already-assigned ally push if adjacent, else move greedily
-    for u in team_units:
-        if u.unit_id in used_units:
-            continue
-        # Can we add support to an ally moving into a contested SC?
         support_opt: Order | None = None
         for ally_id, ally_ord in assigned.items():
             if (
                 ally_ord.order_type is OrderType.MOVE
                 and ally_ord.dst in SUPPLY_CENTERS
                 and ally_ord.dst in ADJACENCY_SET[u.pos]
-                and enemy_threat_count(ally_ord.dst) >= 1
+                and _enemy_threat_count(env, ally_ord.dst, enemy_team) >= 1
             ):
                 support_opt = Order.support(u.unit_id, ally_id, ally_ord.dst)
                 break
@@ -359,24 +325,18 @@ def _plan_t2_team_orders(
             used_units.add(u.unit_id)
             continue
 
-        # Otherwise move toward nearest unowned SC without colliding with claimed_dsts
         cur_dist = _nearest_sc_dist(u.pos, unowned)
-        best_score = -1e9
         best_ord = Order.hold(u.unit_id)
-
-        # Hold option
-        h_score = 0.0
+        best_score = 0.0
         if u.pos in SUPPLY_CENTERS and env.sc_owners[u.pos] == team:
-            h_score = 6.0 if enemy_threat_count(u.pos) >= 1 else 2.0
-        h_score += rng.uniform(0.0, 0.1)
-        best_score = h_score
+            best_score = 5.5 if _enemy_threat_count(env, u.pos, enemy_team) >= 1 else 2.0
+        best_score += rng.uniform(0.0, 0.3)
 
         for adj in ADJACENCY[u.pos]:
             if adj in claimed_dsts:
                 continue
             occ_u = occ.get(adj)
             if occ_u is not None and occ_u.team == team:
-                # Only follow if occupant is moving out
                 occ_ord = assigned.get(occ_u.unit_id)
                 if occ_ord is None or occ_ord.order_type is not OrderType.MOVE:
                     continue
@@ -384,8 +344,8 @@ def _plan_t2_team_orders(
             new_dist = _nearest_sc_dist(adj, unowned)
             score = sc_val + 2.5 * (cur_dist - new_dist)
             if occ_u is not None and occ_u.team == enemy_team:
-                score += 2.0
-            score += rng.uniform(0.0, 0.1)
+                score += 2.5
+            score += rng.uniform(0.0, 0.3)
             if score > best_score:
                 best_score = score
                 best_ord = Order.move(u.unit_id, adj)
@@ -405,7 +365,7 @@ def _plan_t2_team_orders(
 
 
 class HeuristicSupportBot(BaseBot):
-    """T2: Implicitly coordinates SUPPORT pushes/defenses and cuts enemy supports."""
+    """T2: Coordinates SUPPORT on defended/contested SCs and cuts enemy supports."""
 
     name = "T2_Support"
 
@@ -415,17 +375,16 @@ class HeuristicSupportBot(BaseBot):
         player_id: int,
         rng: random.Random,
     ) -> dict[str, Order]:
-        # Derive a shared team seed from the board state so both teammates
-        # resolve tie-breaks identically without communication!
         team = PLAYER_TEAM[player_id]
-        board_sig = (
-            env.turn,
-            tuple(sorted((uid, u.pos) for uid, u in env.units.items())),
-            tuple(sorted(env.sc_owners.items())),
+        # Each player uses its own RNG for decentralized support-cut vs support-push
+        # decisions, while sharing board-convention tie-breaking for cross-player SCs.
+        return _plan_heuristic_support_orders(
+            env,
             team,
+            rng,
+            cut_prob=0.45,
+            player_filter=player_id,
         )
-        shared_rng = random.Random(hash(board_sig) ^ env.seed)
-        return _plan_t2_team_orders(env, team, shared_rng, player_filter=player_id)
 
 
 def evaluate_board(
@@ -450,11 +409,9 @@ def evaluate_board(
     sc_diff = my_scs - en_scs
     unit_diff = len(my_units) - len(en_units)
 
-    # Center control (M1, M2 occupancy)
     my_center = sum(1 for u in my_units if u.pos in MIDFIELD_SCS)
     en_center = sum(1 for u in en_units if u.pos in MIDFIELD_SCS)
 
-    # Proximity of alive units to unowned SCs
     my_targets = [sc for sc in SUPPLY_CENTERS if sc_owners[sc] != team]
     en_targets = [sc for sc in SUPPLY_CENTERS if sc_owners[sc] != enemy]
 
@@ -469,7 +426,6 @@ def evaluate_board(
         else 0
     )
 
-    # Bonus for protecting owned SCs threatened by enemy units
     en_positions = {u.pos for u in en_units}
     my_positions = {u.pos for u in my_units}
     defended_home = 0.0
@@ -477,15 +433,15 @@ def evaluate_board(
         if sc_owners[sc] == team:
             threatened = any(adj in en_positions for adj in ADJACENCY[sc])
             if threatened and sc in my_positions:
-                defended_home += 0.8
+                defended_home += 1.0
             elif threatened and sc not in my_positions:
-                defended_home -= 1.2
+                defended_home -= 1.5
 
     return (
-        10.0 * sc_diff
-        + 5.0 * unit_diff
-        + 1.5 * (my_center - en_center)
-        + 0.6 * (my_prox - en_prox)
+        12.0 * sc_diff
+        + 5.5 * unit_diff
+        + 2.0 * (my_center - en_center)
+        + 0.7 * (my_prox - en_prox)
         + defended_home
     )
 
@@ -514,24 +470,29 @@ def _prune_unit_candidates(
         s = _node_priority(env, adj, team) + 2.0 * (cur_dist - _nearest_sc_dist(adj, unowned))
         occ_u = occ.get(adj)
         if occ_u is not None and occ_u.team == enemy:
-            s += 3.5  # Attack or support-cut
+            s += 3.5
         elif occ_u is not None and occ_u.team == team:
-            s -= 1.5  # Possible follow move, lower priority
+            s -= 1.5
         scored.append((s, Order.move(unit.unit_id, adj)))
 
-    # SUPPORT options (supporting allies into SCs, onto enemies, or holding SCs)
+    # SUPPORT options (including un-cuttable home-unit support for flank moves into M1/M2!)
     for ally in team_units:
         for adj in ADJACENCY[unit.pos]:
             if adj == ally.pos:
                 if adj in SUPPLY_CENTERS or any(
                     occ.get(n) is not None and occ[n].team == enemy for n in ADJACENCY[adj]
                 ):
-                    scored.append((6.0, Order.support(unit.unit_id, ally.unit_id, adj)))
+                    scored.append((6.5, Order.support(unit.unit_id, ally.unit_id, adj)))
             elif adj in ADJACENCY_SET[ally.pos]:
                 sup_val = _node_priority(env, adj, team)
                 occ_u = occ.get(adj)
                 if occ_u is not None and occ_u.team == enemy:
-                    sup_val += 3.0
+                    sup_val += 3.5
+                # Bonus for supporting from a safe home SC (cannot be cut by enemy flank!)
+                if unit.pos in SUPPLY_CENTERS and not any(
+                    occ.get(n) is not None and occ[n].team == enemy for n in ADJACENCY[unit.pos]
+                ):
+                    sup_val += 2.0
                 if sup_val >= 3.0:
                     scored.append((sup_val, Order.support(unit.unit_id, ally.unit_id, adj)))
 
@@ -545,7 +506,7 @@ def _simulate_step_score(
     team_orders: dict[str, Order],
     enemy_orders: dict[str, Order],
 ) -> float:
-    """Fast 1-ply adjudication + board score without full env overhead."""
+    """Fast 1-ply adjudication + board score."""
     all_orders = {**team_orders, **enemy_orders}
     adj_res = adjudicate(env.units, all_orders)
     sc_owners = dict(env.sc_owners)
@@ -556,16 +517,16 @@ def _simulate_step_score(
 
 
 class JointOnePlySearchBot(BaseBot):
-    """T3: Evaluates candidate joint team plans via 1-ply lookahead.
+    """T3: Evaluates candidate joint team moves via 1-ply lookahead.
 
-    Tests pruned joint team move combinations against assumed enemy responses
-    (T1 greedy + T2 heuristic support) and picks the joint plan maximizing
-    worst-case/blended heuristic board score.
+    Tests pruned joint team plans against an ensemble of assumed enemy responses
+    (pure support-push, support-cut + push, and greedy) and picks the joint plan
+    maximizing expected + worst-case heuristic board value.
     """
 
     name = "T3_JointSearch"
 
-    def __init__(self, top_k_per_unit: int = 4, max_joint_plans: int = 128) -> None:
+    def __init__(self, top_k_per_unit: int = 5, max_joint_plans: int = 160) -> None:
         self.top_k_per_unit = top_k_per_unit
         self.max_joint_plans = max_joint_plans
         self._greedy = IndependentGreedyBot()
@@ -585,7 +546,8 @@ class JointOnePlySearchBot(BaseBot):
         if not team_units:
             return {}
 
-        # Shared deterministic seed across teammates so both pick the exact same joint plan
+        # Canonical-symmetric team seed derived from board state so both teammates
+        # converge on the same coordinated joint plan without chat.
         board_sig = (
             env.turn,
             tuple(sorted((uid, u.pos) for uid, u in env.units.items())),
@@ -594,31 +556,40 @@ class JointOnePlySearchBot(BaseBot):
         )
         shared_rng = random.Random(hash(board_sig) ^ env.seed)
 
-        # Build assumed enemy response models:
-        # (1) Enemy T2 Heuristic Support, (2) Enemy T1 Independent Greedy
-        enemy_t2 = _plan_t2_team_orders(env, enemy_team, random.Random(shared_rng.randint(0, 10**9)))
+        # Assumed enemy response ensemble:
+        # 1) Enemy pure support-push (cut_prob=0.0)
+        # 2) Enemy aggressive support-cut + push (cut_prob=1.0)
+        # 3) Enemy mixed support-cut (cut_prob=0.5)
+        # 4) Enemy independent greedy (T1)
+        enemy_push = _plan_heuristic_support_orders(
+            env, enemy_team, random.Random(shared_rng.randint(0, 10**9)), cut_prob=0.0
+        )
+        enemy_cut = _plan_heuristic_support_orders(
+            env, enemy_team, random.Random(shared_rng.randint(0, 10**9)), cut_prob=1.0
+        )
+        enemy_mix = _plan_heuristic_support_orders(
+            env, enemy_team, random.Random(shared_rng.randint(0, 10**9)), cut_prob=0.5
+        )
         enemy_t1: dict[str, Order] = {}
         for epid in TEAM_PLAYERS[enemy_team]:
             enemy_t1.update(
                 self._greedy.select_orders(env, epid, random.Random(shared_rng.randint(0, 10**9)))
             )
-        enemy_responses = [enemy_t2, enemy_t1]
+        enemy_responses = [enemy_push, enemy_cut, enemy_mix, enemy_t1]
 
-        # Generate pruned per-unit candidate orders
         per_unit_opts: list[list[Order]] = [
             _prune_unit_candidates(env, u, top_k=self.top_k_per_unit) for u in team_units
         ]
 
-        # Always include the T2 heuristic plan as a strong baseline candidate
-        t2_plan = _plan_t2_team_orders(env, team, random.Random(shared_rng.randint(0, 10**9)))
         candidate_plans: list[dict[str, Order]] = []
-        if len(t2_plan) == len(team_units):
-            candidate_plans.append(t2_plan)
+        t2_push = _plan_heuristic_support_orders(
+            env, team, random.Random(shared_rng.randint(0, 10**9)), cut_prob=0.0
+        )
+        if len(t2_push) == len(team_units):
+            candidate_plans.append(t2_push)
 
-        # Enumerate Cartesian combinations (filtering invalid/mismatched supports!)
         all_combos = list(itertools.product(*per_unit_opts))
         if len(all_combos) > self.max_joint_plans:
-            # Keep first half (highest-scored heuristic combos) + random sample
             keep_top = self.max_joint_plans // 2
             rest = all_combos[keep_top:]
             shared_rng.shuffle(rest)
@@ -626,30 +597,28 @@ class JointOnePlySearchBot(BaseBot):
 
         for combo in all_combos:
             plan = {u.unit_id: ord_ for u, ord_ in zip(team_units, combo, strict=True)}
-            # Skip plans containing dead/unmatched supports (strictly dominated by HOLD)
-            wasted_support = False
+            # Filter plans with dead/unmatched supports
+            wasted = False
             for ord_ in plan.values():
                 if ord_.order_type is OrderType.SUPPORT:
                     tgt_ord = plan.get(ord_.target_unit_id or "")
                     tgt_unit = env.units.get(ord_.target_unit_id or "")
                     if tgt_ord is None or tgt_unit is None:
-                        wasted_support = True
+                        wasted = True
                         break
                     if ord_.dst == tgt_unit.pos:
                         if tgt_ord.order_type is OrderType.MOVE:
-                            wasted_support = True
+                            wasted = True
                             break
-                    else:
-                        if tgt_ord.order_type is not OrderType.MOVE or tgt_ord.dst != ord_.dst:
-                            wasted_support = True
-                            break
-            if not wasted_support:
+                    elif tgt_ord.order_type is not OrderType.MOVE or tgt_ord.dst != ord_.dst:
+                        wasted = True
+                        break
+            if not wasted:
                 candidate_plans.append(plan)
 
         if not candidate_plans:
             candidate_plans.append({u.unit_id: Order.hold(u.unit_id) for u in team_units})
 
-        # Evaluate each candidate joint plan against assumed enemy responses
         best_val = -1e18
         best_plan = candidate_plans[0]
 
@@ -657,17 +626,13 @@ class JointOnePlySearchBot(BaseBot):
             scores = [
                 _simulate_step_score(env, team, plan, en_resp) for en_resp in enemy_responses
             ]
-            # Risk-averse blend: 0.65 * worst-case + 0.35 * average
-            val = 0.65 * min(scores) + 0.35 * (sum(scores) / len(scores))
-            # Tiny symmetric noise for unbiased tie-breaking
-            val += shared_rng.uniform(0.0, 1e-4)
+            # Balanced minimax + expected value across enemy response distribution
+            val = 0.45 * min(scores) + 0.55 * (sum(scores) / len(scores))
+            val += shared_rng.uniform(0.0, 1e-3)
             if val > best_val:
                 best_val = val
                 best_plan = plan
 
-        # Return only this player's orders (partner executes same shared plan implicitly!)
-        partner_id = PLAYER_PARTNER[player_id]
-        _ = partner_id
         return {
             u.unit_id: best_plan[u.unit_id]
             for u in env.player_units(player_id)
